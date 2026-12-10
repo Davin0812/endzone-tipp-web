@@ -1,0 +1,325 @@
+// Endzone Picks – Push-Funktion (läuft jede Minute per Zeitplan)
+// Verschickt über den Expo-Push-Dienst:
+//  - Tipp-Erinnerung Donnerstag vor dem Nachtspiel und Sonntag vor den ersten Spielen (nur wenn noch nicht fertig getippt)
+//  - Sonntag "Es geht los" zum ersten Anpfiff
+//  - Verletzung eines getippten Spielers, solange man noch tauschen kann
+//  - neue Liga-Chat-Nachrichten und Privatnachrichten
+// Jeder Spieler kann jede Art in der App einzeln abschalten (push_tokens.prefs).
+import { createClient } from 'npm:@supabase/supabase-js@2';
+
+function secretKey(): string {
+  try {
+    const keys = JSON.parse(Deno.env.get('SUPABASE_SECRET_KEYS') ?? '{}');
+    if (keys.default) return keys.default;
+    const first = Object.values(keys)[0];
+    if (first) return String(first);
+  } catch (_) { /* alter Schlüssel */ }
+  return Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ?? '';
+}
+const db = createClient(Deno.env.get('SUPABASE_URL')!, secretKey(), { auth: { persistSession: false } });
+
+type Tok = { token: string; user_id: string; prefs: Record<string, boolean>; lang: string };
+type Msg = { to: string; title: string; body: string; data?: Record<string, unknown>; sound?: string };
+
+const T = {
+  remindThu: { de: ['Tipp-Erinnerung', 'Heute Nacht geht Woche {w} los. In {l} fehlen noch Tipps.'], en: ['Pick reminder', 'Week {w} kicks off tonight. You still have open picks in {l}.'] },
+  remindSun: { de: ['Letzte Chance', 'Gleich starten die Sonntagsspiele. In {l} fehlen noch Tipps.'], en: ['Last call', 'Sunday games start soon. You still have open picks in {l}.'] },
+  live: { de: ['Es geht los! 🏈', 'Die Sonntagsspiele laufen. Verfolge deine Punkte live.'], en: ['Kickoff! 🏈', 'Sunday games are on. Follow your points live.'] },
+  injury: { de: ['Verletzung', '{p} ist als „{s}“ gemeldet. Du kannst ihn bis zum Anpfiff noch tauschen.'], en: ['Injury', '{p} is listed as "{s}". You can still swap him until kickoff.'] },
+  chat: { de: ['{l}', '{n}: {b}'], en: ['{l}', '{n}: {b}'] },
+  dm: { de: ['{n}', '{b}'], en: ['{n}', '{b}'] },
+};
+const fill = (s: string, v: Record<string, string | number>) => s.replace(/\{(\w)\}/g, (_, k) => String(v[k] ?? ''));
+const txt = (kind: keyof typeof T, lang: string, v: Record<string, string | number>) => {
+  const [a, b] = (T[kind] as any)[lang === 'en' ? 'en' : 'de'];
+  return { title: fill(a, v).slice(0, 80), body: fill(b, v).slice(0, 180) };
+};
+
+// Schon verschickt? (pro Schlüssel nur einmal)
+async function once(keys: string[]): Promise<Set<string>> {
+  const fresh = new Set<string>();
+  for (let i = 0; i < keys.length; i += 500) {
+    const { data } = await db.from('push_log').upsert(keys.slice(i, i + 500).map((key) => ({ key })), { onConflict: 'key', ignoreDuplicates: true }).select('key');
+    (data ?? []).forEach((r: { key: string }) => fresh.add(r.key));
+  }
+  return fresh;
+}
+
+async function send(msgs: Msg[]) {
+  let sent = 0;
+  for (let i = 0; i < msgs.length; i += 100) {
+    const chunk = msgs.slice(i, i + 100);
+    const res = await fetch('https://exp.host/--/api/v2/push/send', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(chunk.map((m) => ({ sound: 'default', ...m }))),
+    });
+    const j = await res.json().catch(() => ({}));
+    (j.data ?? []).forEach((r: any, k: number) => {
+      if (r.status === 'ok') sent++;
+      else if (r.details?.error === 'DeviceNotRegistered') db.from('push_tokens').delete().eq('token', chunk[k].to).then(() => {});
+    });
+  }
+  return sent;
+}
+
+const nyDay = (iso: string) => new Date(new Date(iso).toLocaleString('en-US', { timeZone: 'America/New_York' })).getDay(); // 0 = So, 4 = Do
+const MIN = 60000;
+
+
+// ================= Live-Aktivität =================
+// Braucht die Secrets APNS_KEY_ID, APNS_TEAM_ID und APNS_KEY (Inhalt der .p8-Datei von Apple).
+const BUNDLE = 'de.endzonetipp.app';
+const SLOT_ORDER: [string, string][] = [['qb', 'QB'], ['rb', 'RB'], ['wr', 'WR'], ['te', 'TE'], ['k', 'K'], ['pass', 'PASS'], ['rush', 'RUN'], ['def', 'DEF'], ['st', 'ST']];
+let apnsJwt: { t: string; at: number } | null = null;
+
+const b64u = (b: ArrayBuffer | Uint8Array | string) => {
+  const bytes = typeof b === 'string' ? new TextEncoder().encode(b) : new Uint8Array(b as ArrayBuffer);
+  let s = ''; bytes.forEach((x) => { s += String.fromCharCode(x); });
+  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+async function apnsToken(): Promise<string | null> {
+  const kid = Deno.env.get('APNS_KEY_ID'), team = Deno.env.get('APNS_TEAM_ID'), pem = Deno.env.get('APNS_KEY');
+  if (!kid || !team || !pem) return null;
+  if (apnsJwt && Date.now() - apnsJwt.at < 40 * 60000) return apnsJwt.t;
+  const der = Uint8Array.from(atob(pem.replace(/-----[^-]+-----/g, '').replace(/\s+/g, '')), (c) => c.charCodeAt(0));
+  const key = await crypto.subtle.importKey('pkcs8', der, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['sign']);
+  const head = b64u(JSON.stringify({ alg: 'ES256', kid })), body = b64u(JSON.stringify({ iss: team, iat: Math.floor(Date.now() / 1000) }));
+  const sig = await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, key, new TextEncoder().encode(head + '.' + body));
+  apnsJwt = { t: `${head}.${body}.${b64u(sig)}`, at: Date.now() };
+  return apnsJwt.t;
+}
+async function apns(token: string, aps: Record<string, unknown>, prio = 10): Promise<number> {
+  const jwt = await apnsToken();
+  if (!jwt) return -1;
+  const host = Deno.env.get('APNS_SANDBOX') ? 'api.sandbox.push.apple.com' : 'api.push.apple.com';
+  const res = await fetch(`https://${host}/3/device/${token}`, {
+    method: 'POST',
+    headers: { authorization: `bearer ${jwt}`, 'apns-push-type': 'liveactivity', 'apns-topic': `${BUNDLE}.push-type.liveactivity`, 'apns-priority': String(prio) },
+    body: JSON.stringify({ aps: { timestamp: Math.floor(Date.now() / 1000), ...aps } }),
+  });
+  await res.text().catch(() => '');
+  return res.status;
+}
+const short = (n: string) => { const p = String(n || '').split(' '); return p.length > 1 ? p[0][0] + '. ' + p.slice(1).join(' ') : n; };
+const nick = (n: string) => String(n || '').split(' ').pop() || n;
+const num = (x: number, lang: string) => { const v = (Math.round(x * 10) / 10).toFixed(1); return lang === 'en' ? v : v.replace('.', ','); };
+
+async function liveActivities(now: number) {
+  const { data: rows } = await db.from('activity_tokens').select('*').eq('enabled', true);
+  const devs = (rows ?? []).filter((r: any) => r.start_token || r.activity_token);
+  if (!devs.length) return 'keine Geräte';
+  // Aktuelle Woche: erstes Spiel, das vor weniger als 5 Stunden begann oder noch kommt
+  const { data: next } = await db.from('games').select('season,week').gte('kickoff', new Date(now - 5 * 3600000).toISOString()).order('kickoff').limit(1);
+  if (!next?.[0]) return 'keine Woche';
+  const { season, week } = next[0];
+  const { data: games } = await db.from('games').select('kickoff,home_id,visitor_id,state').eq('season', season).eq('week', week);
+  const gs = games ?? [];
+  const gameOf = (t: number) => gs.find((g: any) => g.home_id === t || g.visitor_id === t);
+  const status = (t: number) => { const g = gameOf(t); if (!g) return 0; if (g.state === 'final') return 2; return new Date(g.kickoff).getTime() <= now ? 1 : 0; };
+  const anyLive = gs.some((g: any) => g.state !== 'final' && new Date(g.kickoff).getTime() <= now);
+  const allDone = gs.length > 0 && gs.every((g: any) => g.state === 'final');
+
+  // Liga je Gerät: gewählte Liga, sonst die erste eigene
+  const users = [...new Set(devs.map((d: any) => d.user_id))];
+  const { data: mem } = await db.from('league_members').select('league_id,user_id,leagues!inner(id,name,type,bonus,season)').in('user_id', users);
+  const myLeagues = (mem ?? []).filter((m: any) => m.leagues.season === season);
+  const leagueFor = (d: any) => (myLeagues.find((m: any) => m.user_id === d.user_id && m.league_id === d.league_id) || myLeagues.find((m: any) => m.user_id === d.user_id))?.leagues;
+  const lids = [...new Set(devs.map((d: any) => leagueFor(d)?.id).filter(Boolean))] as string[];
+  if (!lids.length) return 'keine Ligen';
+  const { data: picks } = await db.from('picks').select('league_id,user_id,slot,team_id,player_id,captain').in('league_id', lids).eq('season', season).eq('week', week);
+  const { data: tp } = await db.from('team_week_points').select('team_id,slot,points').eq('season', season).eq('week', week);
+  const { data: pp } = await db.from('player_week_points').select('player_id,slot,points').eq('season', season).eq('week', week);
+  const tpts = new Map((tp ?? []).map((r: any) => [r.team_id + '|' + r.slot, Number(r.points)]));
+  const ppts = new Map((pp ?? []).map((r: any) => [r.player_id + '|' + r.slot, Number(r.points)]));
+  const ptsOf = (p: any) => (p.player_id ? ppts.get(p.player_id + '|' + p.slot) : tpts.get(p.team_id + '|' + p.slot)) ?? 0;
+  const pids = [...new Set((picks ?? []).map((p: any) => p.player_id).filter(Boolean))];
+  const { data: pl } = pids.length ? await db.from('players').select('id,name').in('id', pids) : { data: [] };
+  const { data: tm } = await db.from('teams').select('id,name');
+  const pname = new Map((pl ?? []).map((p: any) => [p.id, p.name]));
+  const tname = new Map((tm ?? []).map((t: any) => [t.id, t.name]));
+  const { data: tokRows } = await db.from('push_tokens').select('user_id,lang');
+  const langOf = new Map((tokRows ?? []).map((t: any) => [t.user_id, t.lang]));
+
+  // Wochenpunkte je Spieler und Liga
+  const tot = new Map<string, number>();
+  (picks ?? []).forEach((p: any) => {
+    const lg = myLeagues.find((m: any) => m.league_id === p.league_id)?.leagues;
+    const v = ptsOf(p) * (lg?.bonus && p.captain ? 2 : 1);
+    tot.set(p.league_id + '|' + p.user_id, (tot.get(p.league_id + '|' + p.user_id) || 0) + v);
+  });
+
+  let sent = 0;
+  for (const d of devs) {
+    const lg = leagueFor(d);
+    if (!lg) continue;
+    const lang = langOf.get(d.user_id) || 'de';
+    const mine = (picks ?? []).filter((p: any) => p.league_id === lg.id && p.user_id === d.user_id);
+    if (!mine.length) continue;
+    const started = mine.some((p: any) => status(p.team_id) > 0);
+    const me = tot.get(lg.id + '|' + d.user_id) || 0;
+    const others = [...tot.entries()].filter(([k]) => k.startsWith(lg.id + '|')).map(([, v]) => v);
+    const rank = 1 + others.filter((v) => v > me).length;
+    const rowsOut = SLOT_ORDER.map(([s, lab]) => {
+      const p = mine.find((x: any) => x.slot === s);
+      if (!p) return [lab, '–', '–', 0];
+      const st = status(p.team_id);
+      const name = p.player_id ? short(pname.get(p.player_id) || '') : nick(tname.get(p.team_id) || '');
+      const v = ptsOf(p) * (lg.bonus && p.captain ? 2 : 1);
+      return [lab, name + (lg.bonus && p.captain ? ' (C)' : ''), st === 0 ? '–' : num(v, lang), st];
+    });
+    const props = {
+      lg: lg.name.slice(0, 26), sub: (lang === 'en' ? 'Week ' : 'Woche ') + (week <= 18 ? week : ['WC', 'DIV', 'CONF', 'SB'][week - 19] || week) + ' · ' + (lang === 'en' ? 'Rank ' : 'Platz ') + rank + '/' + others.length,
+      me: num(me, lang), op: null, rank: '#' + rank, rows: rowsOut,
+    };
+    const state = { name: 'PicksActivity', props: JSON.stringify(props) };
+    const hash = state.props;
+    const sameWeek = d.season === season && d.week === week;
+
+    if (d.activity_token && sameWeek) {
+      const finished = allDone || mine.every((p: any) => status(p.team_id) === 2);
+      if (finished) {
+        const code = await apns(d.activity_token, { event: 'end', 'content-state': state, 'dismissal-date': Math.floor(now / 1000) + 2 * 3600 });
+        await db.from('activity_tokens').update({ activity_token: null, hash }).eq('device', d.device);
+        if (code === 200) sent++;
+      } else if (hash !== d.hash) {
+        const code = await apns(d.activity_token, { event: 'update', 'content-state': state, 'stale-date': Math.floor(now / 1000) + 30 * 60 });
+        if (code === 410 || code === 400) await db.from('activity_tokens').update({ activity_token: null }).eq('device', d.device);
+        else await db.from('activity_tokens').update({ hash }).eq('device', d.device);
+        if (code === 200) sent++;
+      }
+    } else if (d.start_token && started && anyLive && !sameWeek) {
+      // Beim ersten Anpfiff deiner Picks automatisch starten (einmal pro Woche)
+      const code = await apns(d.start_token, {
+        event: 'start', 'content-state': state, 'attributes-type': 'LiveActivityAttributes', attributes: { url: 'endzonepicks://live' },
+        alert: { title: lang === 'en' ? 'Your picks are live' : 'Deine Picks laufen', body: lang === 'en' ? 'Follow your points on the lock screen.' : 'Verfolge deine Punkte auf dem Sperrbildschirm.' },
+      });
+      if (code === 200) { sent++; await db.from('activity_tokens').update({ season, week, hash, activity_token: null }).eq('device', d.device); }
+    }
+  }
+  return { geraete: devs.length, gesendet: sent };
+}
+
+Deno.serve(async () => {
+  const now = Date.now();
+  const out: Record<string, unknown> = {};
+  const { data: toks } = await db.from('push_tokens').select('token,user_id,prefs,lang');
+  const tokens = (toks ?? []) as Tok[];
+  const byUser: Record<string, Tok[]> = {};
+  tokens.forEach((t) => { (byUser[t.user_id] = byUser[t.user_id] || []).push(t); });
+  const want = (t: Tok, k: string) => (t.prefs ?? {})[k] !== false;
+  const msgs: Msg[] = [];
+  const toUser = (uid: string, kind: string, mk: (t: Tok) => Omit<Msg, 'to'>) => {
+    (byUser[uid] || []).forEach((t) => { if (want(t, kind)) msgs.push({ to: t.token, ...mk(t) }); });
+  };
+
+  // ---------- Aktuelle NFL-Woche ----------
+  const { data: next } = await db.from('games').select('season,week,kickoff').gte('kickoff', new Date(now - 6 * 3600000).toISOString()).order('kickoff').limit(1);
+  const g0 = next?.[0];
+  if (g0) {
+    const { season, week } = g0;
+    const { data: games } = await db.from('games').select('kickoff,home_id,visitor_id').eq('season', season).eq('week', week).order('kickoff');
+    const gs = games ?? [];
+    const thu = gs.find((g: any) => nyDay(g.kickoff) === 4);
+    const sun = gs.find((g: any) => nyDay(g.kickoff) === 0);
+    const inWin = (iso: string | undefined, from: number, to: number) => !!iso && now >= new Date(iso).getTime() - from && now < new Date(iso).getTime() - to;
+
+    // Erinnerungen: Do 3 h vor dem Nachtspiel, So 2 h vor dem ersten Spiel
+    const rem = inWin(thu?.kickoff, 180 * MIN, 0) ? 'remindThu' : inWin(sun?.kickoff, 120 * MIN, 0) ? 'remindSun' : null;
+    if (rem && Object.keys(byUser).length) {
+      const users = Object.keys(byUser);
+      const { data: mem } = await db.from('league_members').select('league_id,user_id,leagues!inner(name,season,is_global)').in('user_id', users);
+      const { data: pk } = await db.from('picks').select('league_id,user_id').eq('season', season).eq('week', week).in('user_id', users);
+      const cnt: Record<string, number> = {};
+      (pk ?? []).forEach((p: any) => { const k = p.league_id + p.user_id; cnt[k] = (cnt[k] || 0) + 1; });
+      const open: Record<string, string[]> = {};
+      (mem ?? []).forEach((m: any) => {
+        if (m.leagues.season !== season) return;
+        if ((cnt[m.league_id + m.user_id] || 0) < 9) (open[m.user_id] = open[m.user_id] || []).push(m.leagues.name);
+      });
+      const keys = Object.keys(open).map((u) => `${rem}-${season}-${week}-${u}`);
+      const ok = await once(keys);
+      Object.entries(open).forEach(([u, ls]) => {
+        if (!ok.has(`${rem}-${season}-${week}-${u}`)) return;
+        const l = ls.length > 2 ? ls.slice(0, 2).join(', ') + ' …' : ls.join(', ');
+        toUser(u, 'remind', (t) => ({ ...txt(rem as any, t.lang, { w: week, l }), data: { tab: 'tipp' } }));
+      });
+      out.remind = Object.keys(open).length;
+    }
+
+    // Sonntag: Es geht los (bis 20 Minuten nach dem ersten Anpfiff)
+    if (sun && now >= new Date(sun.kickoff).getTime() && now < new Date(sun.kickoff).getTime() + 20 * MIN) {
+      const keys = Object.keys(byUser).map((u) => `live-${season}-${week}-${u}`);
+      const ok = await once(keys);
+      Object.keys(byUser).forEach((u) => { if (ok.has(`live-${season}-${week}-${u}`)) toUser(u, 'live', (t) => ({ ...txt('live', t.lang, {}), data: { tab: 'live' } })); });
+    }
+
+    // Verletzungen getippter Spieler (nur solange das Spiel noch nicht begonnen hat)
+    const { data: pp } = await db.from('picks').select('user_id,player_id,team_id').eq('season', season).eq('week', week).not('player_id', 'is', null);
+    const pids = [...new Set((pp ?? []).map((p: any) => p.player_id))];
+    if (pids.length && tokens.length) {
+      const { data: inj } = await db.from('injuries').select('player_id,status').in('player_id', pids);
+      const bad = new Map<number, string>();
+      (inj ?? []).forEach((i: any) => { if (i.status && !/^(active|probable)$/i.test(i.status)) bad.set(i.player_id, i.status); });
+      if (bad.size) {
+        const { data: pl } = await db.from('players').select('id,name').in('id', [...bad.keys()]);
+        const pn = new Map((pl ?? []).map((p: any) => [p.id, p.name]));
+        const ko = (team: number) => gs.find((g: any) => g.home_id === team || g.visitor_id === team)?.kickoff;
+        const cand = new Map<string, any>();
+        (pp ?? []).forEach((p: any) => {
+          const k = ko(p.team_id);
+          if (!bad.has(p.player_id) || !k || new Date(k).getTime() <= now) return;
+          const key = `inj-${season}-${week}-${p.user_id}-${p.player_id}-${bad.get(p.player_id)}`;
+          cand.set(key, p);
+        });
+        const ok = await once([...cand.keys()]);
+        cand.forEach((p, key) => {
+          if (ok.has(key)) toUser(p.user_id, 'injury', (t) => ({ ...txt('injury', t.lang, { p: pn.get(p.player_id) || 'Dein Spieler', s: bad.get(p.player_id)! }), data: { tab: 'tipp' } }));
+        });
+        out.injury = cand.size;
+      }
+    }
+  }
+
+  // ---------- Liga-Chat und Privatnachrichten ----------
+  const { data: st } = await db.from('push_state').select('*').eq('id', 1).maybeSingle();
+  const lastChat = st?.last_chat ?? 0, lastDm = st?.last_dm ?? 0;
+  const { data: chats } = await db.from('chat_messages').select('id,league_id,user_id,body').gt('id', lastChat).order('id').limit(300);
+  const { data: dms } = await db.from('direct_messages').select('id,sender,recipient,body').gt('id', lastDm).order('id').limit(300);
+  const cl = chats ?? [], dl = dms ?? [];
+  if (cl.length || dl.length) {
+    const ids = [...new Set([...cl.map((c: any) => c.user_id), ...dl.map((d: any) => d.sender)])];
+    const { data: prof } = await db.from('profiles').select('id,name').in('id', ids);
+    const names = new Map((prof ?? []).map((p: any) => [p.id, p.name]));
+    const { data: blocks } = await db.from('blocks').select('blocker,blocked');
+    const blocked = new Set((blocks ?? []).map((b: any) => b.blocker + b.blocked));
+    if (cl.length) {
+      const lids = [...new Set(cl.map((c: any) => c.league_id))];
+      const { data: lg } = await db.from('leagues').select('id,name,is_global').in('id', lids);
+      const { data: mem } = await db.from('league_members').select('league_id,user_id').in('league_id', lids).in('user_id', Object.keys(byUser));
+      const lname = new Map((lg ?? []).map((l: any) => [l.id, l]));
+      // Pro Liga und Empfänger höchstens eine Nachricht je Lauf (die neueste)
+      const lastBy = new Map<string, any>();
+      cl.forEach((c: any) => lastBy.set(c.league_id, c));
+      (mem ?? []).forEach((m: any) => {
+        const c = lastBy.get(m.league_id), l = lname.get(m.league_id);
+        if (!c || !l || l.is_global || c.user_id === m.user_id || blocked.has(m.user_id + c.user_id)) return;
+        toUser(m.user_id, 'chat', (t) => ({ ...txt('chat', t.lang, { l: l.name, n: names.get(c.user_id) || 'Spieler', b: c.body }), data: { tab: 'liga', league: c.league_id } }));
+      });
+    }
+    dl.forEach((d: any) => {
+      if (blocked.has(d.recipient + d.sender)) return;
+      toUser(d.recipient, 'dm', (t) => ({ ...txt('dm', t.lang, { n: names.get(d.sender) || 'Spieler', b: d.body }), data: { tab: 'chat', dm: d.sender } }));
+    });
+    await db.from('push_state').upsert({
+      id: 1,
+      last_chat: cl.length ? cl[cl.length - 1].id : lastChat,
+      last_dm: dl.length ? dl[dl.length - 1].id : lastDm,
+    });
+  }
+
+  out.sent = msgs.length ? await send(msgs) : 0;
+  try { out.activity = await liveActivities(now); } catch (e) { out.activityError = String((e as Error).message); }
+  // Alte Einträge aufräumen (älter als 30 Tage)
+  if (new Date(now).getUTCMinutes() === 0) await db.from('push_log').delete().lt('created_at', new Date(now - 30 * 86400000).toISOString());
+  return Response.json({ ok: true, ...out });
+});
